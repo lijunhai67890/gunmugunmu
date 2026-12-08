@@ -11,6 +11,8 @@ import ipaddress
 import json
 import re
 import socket
+import ssl
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -90,10 +92,22 @@ def reputation(ips):
     return result
 
 
-def tcp_ok(ip):
+def tls_ms(ip):
+    """TLS handshake to the entry IP (generic SNI); returns ms or None."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    start = time.time()
+    try:
+        with socket.create_connection((ip, 443), timeout=3) as sock:
+            with ctx.wrap_socket(sock, server_hostname="www.cloudflare.com"):
+                return (time.time() - start) * 1000
+    except Exception:
+        pass
+    start = time.time()
     try:
         with socket.create_connection((ip, 443), timeout=3):
-            return ip
+            return 10000 + (time.time() - start) * 1000
     except Exception:
         return None
 
@@ -118,9 +132,12 @@ def main():
     scored.sort(key=lambda x: (x[0], x[1]))
     pool = scored[:MAX_KEEP * 2]
     with ThreadPoolExecutor(max_workers=50) as ex:
-        alive = {ip for ip in ex.map(lambda x: tcp_ok(x[1]), pool) if ip}
-    kept = [x for x in pool if x[1] in alive][:MAX_KEEP]
-    print("tcp alive", len(alive), "of", len(pool))
+        lat = dict(zip([x[1] for x in pool],
+                       ex.map(lambda x: tls_ms(x[1]), pool)))
+    alive = {ip for ip, ms in lat.items() if ms is not None}
+    kept = sorted((x for x in pool if x[1] in alive),
+                  key=lambda x: lat[x[1]])[:MAX_KEEP]
+    print("tls alive", len(alive), "of", len(pool))
     if not kept:
         raise SystemExit("no entries left after screening")
     lines = [f"{ip}:443#{cc} · {label} · 低风险入口"
